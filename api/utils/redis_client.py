@@ -29,15 +29,22 @@ class RedisClient:
     def client(self) -> Optional[aioredis.Redis]:
         return self._redis
 
-    async def update_driver_location(self, driver_id: str, lat: float, lng: float):
-        """Update coordinates without changing the driver's availability state."""
+    async def update_driver_location(
+        self, driver_id: str, lat: float, lng: float, status: str = "AVAILABLE"
+    ):
+        """Update coordinates and mirror the authoritative database availability state."""
         if not self._redis:
             return
-        await self._redis.geoadd(settings.REDIS_DRIVER_GEO_KEY, (lng, lat, driver_id))
         info_key = f"driver:{driver_id}:info"
-        # Do not overwrite BUSY/OFFLINE with AVAILABLE on every telemetry heartbeat.
-        await self._redis.hset(info_key, mapping={"lat": str(lat), "lng": str(lng)})
+        await self._redis.hset(
+            info_key,
+            mapping={"lat": str(lat), "lng": str(lng), "status": status},
+        )
         await self._redis.expire(info_key, 120)
+        if status == "AVAILABLE":
+            await self._redis.geoadd(settings.REDIS_DRIVER_GEO_KEY, (lng, lat, driver_id))
+        else:
+            await self._redis.zrem(settings.REDIS_DRIVER_GEO_KEY, driver_id)
 
     async def find_nearest_driver(
         self, pickup_lat: float, pickup_lng: float, radius_km: float = 25.0
