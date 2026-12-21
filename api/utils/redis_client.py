@@ -92,3 +92,6 @@ class RedisClient:
             )
             await self._redis.expire(f"driver:{driver_id}:info", 120)
             await self._redis.geoadd(settings.REDIS_DRIVER_GEO_KEY, (lng, lat, driver_id))
+
+
+redis_client = RedisClient()
