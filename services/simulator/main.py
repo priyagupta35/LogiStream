@@ -7,7 +7,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
 from api.config import settings
-from api.models.entities import Order, Delivery, DeliveryEvent, Driver, OrderStatus, DriverStatus
+from api.models.entities import Order, Delivery, DeliveryEvent, OrderStatus, DriverStatus
 from api.utils.outbox import build_outbox_event
 from api.utils.redis_client import RedisClient
 
@@ -39,6 +39,7 @@ def emit_event(db: AsyncSession, event_type: str, order_id: str, driver_id: str)
 
 
 async def simulate_active_deliveries(producer: AIOKafkaProducer):
+    location_updates = []
     async with AsyncSessionLocal() as db:
         query = select(Order).options(
             selectinload(Order.delivery).selectinload(Delivery.driver)
@@ -89,19 +90,16 @@ async def simulate_active_deliveries(producer: AIOKafkaProducer):
                     emit_event(db, "OrderDelivered", order.id, driver.id)
 
             driver.last_ping = datetime.utcnow()
-            await redis_client.update_driver_location(
-                driver.id, driver.current_lat, driver.current_lng, status=driver.status.value
-            )
+            location_updates.append((
+                driver.id, driver.current_lat, driver.current_lng, driver.status.value
+            ))
 
         # Business state, audit rows, and Kafka outbox events commit atomically.
         await db.commit()
 
-    # Refresh availability in Redis only after the database transaction commits.
-    # This avoids exposing a driver as AVAILABLE if the delivery commit fails.
-    for order in active_orders:
-        if order.status == OrderStatus.DELIVERED and order.delivery and order.delivery.driver:
-            driver = order.delivery.driver
-            await redis_client.set_driver_available(driver.id, driver.current_lat, driver.current_lng)
+    # Update the Redis index only after PostgreSQL confirms the state transition.
+    for driver_id, lat, lng, status in location_updates:
+        await redis_client.update_driver_location(driver_id, lat, lng, status=status)
 
 
 async def run_simulator():
