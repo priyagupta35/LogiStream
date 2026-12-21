@@ -8,7 +8,7 @@ from api.config import settings
 from api.database import engine, Base
 from api.utils.kafka_producer import producer
 from api.utils.redis_client import redis_client
-from api.routers import auth, orders, drivers, tracking
+from api.routers import auth, orders, drivers, tracking, analytics
 
 # Configure logging
 logging.basicConfig(
@@ -104,3 +104,4 @@ app.include_router(auth.router, prefix=settings.API_V1_STR)
 app.include_router(orders.router, prefix=settings.API_V1_STR)
 app.include_router(drivers.router, prefix=settings.API_V1_STR)
 app.include_router(tracking.router, prefix=settings.API_V1_STR)
+app.include_router(analytics.router, prefix=settings.API_V1_STR)

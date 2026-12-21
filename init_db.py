@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 import logging
 from api.database import engine, Base, AsyncSessionLocal
@@ -75,5 +76,15 @@ async def seed():
     await redis_client.disconnect()
     logger.info("LogiStream database initialized & initial fleet seeded successfully!")
 
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Initialize LogiStream DB and fleet.")
+    parser.add_argument("--demo-orders", type=int, default=0, help="Optional number of demo historical orders to seed")
+    args = parser.parse_args()
+
     asyncio.run(seed())
+    if args.demo_orders > 0:
+        from seed_analytics_demo import seed_postgres_orders
+
+        inserted = asyncio.run(seed_postgres_orders(order_count=args.demo_orders))
+        logger.info(f"Seeded {inserted} historical demo orders for analytics.")
