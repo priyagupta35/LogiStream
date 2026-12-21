@@ -368,3 +368,17 @@ async def test_dispatch_persists_driver_assigned_outbox_when_kafka_send_fails(mo
             assert outbox.status == OUTBOX_STATUS_PENDING
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_event_producer_initializes_aiokafka_with_valid_kwargs(monkeypatch):
+    from api.utils import kafka_producer as kp_mod
+
+    started = AsyncMock()
+    monkeypatch.setattr(kp_mod.AIOKafkaProducer, "start", started)
+
+    ep = EventProducer()
+    await ep.start()
+    assert ep._is_connected is True
+    assert ep._producer is not None
+    started.assert_awaited_once()
