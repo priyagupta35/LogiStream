@@ -36,7 +36,6 @@ async def update_driver_location(
     driver.last_ping = datetime.utcnow()
     await db.commit()
     await db.refresh(driver)
-
     await redis_client.update_driver_location(
         driver_id=driver.id,
         lat=loc_in.latitude,
@@ -62,11 +61,7 @@ async def update_driver_status(
     driver.status = status_in.status
     await db.commit()
     await db.refresh(driver)
-
-    if status_in.status == DriverStatus.AVAILABLE and driver.current_lat is not None and driver.current_lng is not None:
-        await redis_client.set_driver_available(driver.id, driver.current_lat, driver.current_lng)
-    elif status_in.status != DriverStatus.AVAILABLE:
-        await redis_client.set_driver_busy(driver.id)
+    await redis_client.set_driver_status(driver.id, driver.status.value)
     return driver
 
 
