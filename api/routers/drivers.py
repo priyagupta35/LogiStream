@@ -74,7 +74,7 @@ async def find_nearby_drivers(
     radius_km: float = Query(25.0, ge=1.0, le=100.0)
 ):
     """
-    Sub-millisecond discovery of nearest fleet units via Redis GEOSEARCH.
+    Low-latency discovery of nearest fleet units via Redis GEOSEARCH.
     """
     nearest_driver_id = await redis_client.find_nearest_driver(
         pickup_lat=lat,
