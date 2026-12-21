@@ -302,6 +302,15 @@ def ingest_kafka_events(
     return stats
 
 
+def normalize_sync_db_url(database_url: str) -> str:
+    """Ensure postgresql:// URLs explicitly use psycopg2 from requirements.txt."""
+    if database_url.startswith("postgresql://"):
+        return database_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+    if database_url.startswith("postgresql+asyncpg://"):
+        return database_url.replace("postgresql+asyncpg://", "postgresql+psycopg2://", 1)
+    return database_url
+
+
 async def consume_kafka_to_star_schema(
     bootstrap_servers: str = settings.KAFKA_BOOTSTRAP_SERVERS,
     database_url: str = settings.SYNC_DATABASE_URL,
@@ -312,7 +321,7 @@ async def consume_kafka_to_star_schema(
     """Read Kafka events from orders.events and delivery.events and load into PostgreSQL."""
     from aiokafka import AIOKafkaConsumer
 
-    engine = create_engine(database_url, echo=False)
+    engine = create_engine(normalize_sync_db_url(database_url), echo=False)
     WarehouseBase.metadata.create_all(engine)
     SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 

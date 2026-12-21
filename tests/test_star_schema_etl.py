@@ -2,7 +2,7 @@ from datetime import date
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
-from warehouse.kafka_etl import ingest_kafka_events
+from warehouse.kafka_etl import ingest_kafka_events, normalize_sync_db_url
 from warehouse.models import DimDate, DimDriver, EtlIngestedEvent, FactDelivery, WarehouseBase
 
 
@@ -183,3 +183,9 @@ def test_failed_cancelled_and_invalid_events():
             assert sun.is_weekend is True
     finally:
         engine.dispose()
+
+
+def test_normalize_sync_db_url_uses_psycopg2():
+    assert normalize_sync_db_url("postgresql://u:p@h:5432/db") == "postgresql+psycopg2://u:p@h:5432/db"
+    assert normalize_sync_db_url("postgresql+asyncpg://u:p@h:5432/db") == "postgresql+psycopg2://u:p@h:5432/db"
+    assert normalize_sync_db_url("sqlite:///:memory:") == "sqlite:///:memory:"
