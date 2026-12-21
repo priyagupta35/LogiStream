@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,14 +13,12 @@ from api.utils.outbox import run_outbox_relay
 from api.utils.redis_client import redis_client
 from api.routers import auth, orders, drivers, tracking, analytics
 
-# Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s - %(message)s"
 )
 logger = logging.getLogger("logistream.api")
 
-# Prometheus Metrics
 REQUESTS_TOTAL = Counter(
     "logistream_http_requests_total",
     "Total HTTP Requests",
@@ -31,31 +30,22 @@ REQUEST_DURATION = Histogram(
     ["endpoint"]
 )
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Lifecycle event handler for managing service startup and graceful teardown."""
     logger.info("Initializing LogiStream API Service...")
-
-    # 1. Initialize DB tables
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     logger.info("Database schemas initialized.")
-
-    # 2. Connect Kafka Producer
     await producer.start()
-
-    # 3. Connect Redis
     await redis_client.connect()
 
-    # 4. Start Transactional Outbox Relay
     outbox_stop_event = asyncio.Event()
     outbox_relay_task = asyncio.create_task(
         run_outbox_relay(AsyncSessionLocal, producer, stop_event=outbox_stop_event)
     )
-
     yield
 
-    # Teardown
     logger.info("Shutting down LogiStream API Service...")
     outbox_stop_event.set()
     await outbox_relay_task
@@ -64,52 +54,53 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
     logger.info("Service connections cleanly closed.")
 
+
 app = FastAPI(
     title=settings.PROJECT_NAME,
     description="Event-Driven Logistics & Real-Time Delivery Backend Engine.",
     version="1.0.0",
     lifespan=lifespan,
     docs_url="/docs",
-    redoc_url="/redoc"
+    redoc_url="/redoc",
 )
 
-# CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Metrics Middleware
+
 @app.middleware("http")
 async def monitor_requests(request: Request, call_next):
-    endpoint = request.url.path
-    with REQUEST_DURATION.labels(endpoint=endpoint).time():
-        response: Response = await call_next(request)
-        REQUESTS_TOTAL.labels(
-            method=request.method,
-            endpoint=endpoint,
-            status=response.status_code
-        ).inc()
-        return response
+    started_at = time.perf_counter()
+    response: Response = await call_next(request)
+    duration = time.perf_counter() - started_at
 
-# Prometheus scraping endpoint
+    # Use FastAPI's normalized route template, never raw IDs/query strings.
+    route = request.scope.get("route")
+    endpoint = getattr(route, "path", "unmatched")
+    REQUEST_DURATION.labels(endpoint=endpoint).observe(duration)
+    REQUESTS_TOTAL.labels(
+        method=request.method,
+        endpoint=endpoint,
+        status=response.status_code,
+    ).inc()
+    return response
+
+
 @app.get("/metrics", tags=["Observability"])
 def metrics():
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
-# Health endpoint
+
 @app.get("/health", tags=["Health"])
 async def health_check():
-    return {
-        "status": "HEALTHY",
-        "service": "LogiStream API",
-        "version": "1.0.0"
-    }
+    return {"status": "HEALTHY", "service": "LogiStream API", "version": "1.0.0"}
 
-# Include Routers
+
 app.include_router(auth.router, prefix=settings.API_V1_STR)
 app.include_router(orders.router, prefix=settings.API_V1_STR)
 app.include_router(drivers.router, prefix=settings.API_V1_STR)
