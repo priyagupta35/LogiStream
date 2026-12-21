@@ -2,15 +2,18 @@ import json
 import asyncio
 from typing import Dict, List
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, HTTPException
+from jose import JWTError, jwt
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 
+from api.config import settings
 from api.database import get_db, AsyncSessionLocal
-from api.models.entities import Order, Delivery, DeliveryEvent, Driver
-from api.utils.redis_client import redis_client
+from api.models.entities import Order, User, UserRole, Driver
+from api.security import get_current_user
 
 router = APIRouter(prefix="/tracking", tags=["Live Tracking & Telemetry"])
+
 
 class ConnectionManager:
     """Manages active WebSocket subscribers per order_id."""
@@ -19,52 +22,65 @@ class ConnectionManager:
 
     async def connect(self, order_id: str, websocket: WebSocket):
         await websocket.accept()
-        if order_id not in self.active_connections:
-            self.active_connections[order_id] = []
-        self.active_connections[order_id].append(websocket)
+        self.active_connections.setdefault(order_id, []).append(websocket)
 
     def disconnect(self, order_id: str, websocket: WebSocket):
-        if order_id in self.active_connections:
-            if websocket in self.active_connections[order_id]:
-                self.active_connections[order_id].remove(websocket)
-            if not self.active_connections[order_id]:
-                del self.active_connections[order_id]
+        connections = self.active_connections.get(order_id, [])
+        if websocket in connections:
+            connections.remove(websocket)
+        if not connections:
+            self.active_connections.pop(order_id, None)
 
-    async def broadcast_order_update(self, order_id: str, message: dict):
-        if order_id in self.active_connections:
-            payload = json.dumps(message)
-            for connection in self.active_connections[order_id]:
-                try:
-                    await connection.send_text(payload)
-                except Exception:
-                    pass
 
 manager = ConnectionManager()
 
-@router.get("/{order_id}")
-async def get_tracking_snapshot(order_id: str, db: AsyncSession = Depends(get_db)):
-    """Provides current tracking telemetry, assigned driver location, and audit events."""
-    query = select(Order).options(
-        selectinload(Order.delivery),
-        selectinload(Order.events)
-    ).filter(Order.id == order_id)
-    
-    res = await db.execute(query)
-    order = res.scalars().first()
 
+async def _user_can_access_order(db: AsyncSession, order: Order, user: User) -> bool:
+    if user.role == UserRole.ADMIN or order.customer_id == user.id:
+        return True
+    if user.role == UserRole.DRIVER and order.delivery:
+        result = await db.execute(
+            select(Driver.id).where(
+                Driver.id == order.delivery.driver_id,
+                Driver.user_id == user.id,
+            )
+        )
+        return result.scalar_one_or_none() is not None
+    return False
+
+
+async def _load_tracking_order(db: AsyncSession, order_id: str):
+    result = await db.execute(
+        select(Order)
+        .options(selectinload(Order.delivery), selectinload(Order.events))
+        .where(Order.id == order_id)
+    )
+    return result.scalars().first()
+
+
+@router.get("/{order_id}")
+async def get_tracking_snapshot(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return tracking data only to the customer, assigned driver, or an admin."""
+    order = await _load_tracking_order(db, order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if not await _user_can_access_order(db, order, current_user):
+        raise HTTPException(status_code=403, detail="Access denied to this order")
 
     driver_loc = None
     if order.delivery and order.delivery.driver_id:
-        driver_res = await db.execute(select(Driver).filter(Driver.id == order.delivery.driver_id))
-        driver = driver_res.scalars().first()
+        result = await db.execute(select(Driver).where(Driver.id == order.delivery.driver_id))
+        driver = result.scalars().first()
         if driver:
             driver_loc = {
                 "driver_id": driver.id,
                 "lat": driver.current_lat,
                 "lng": driver.current_lng,
-                "last_ping": driver.last_ping.isoformat() if driver.last_ping else None
+                "last_ping": driver.last_ping.isoformat() if driver.last_ping else None,
             }
 
     return {
@@ -74,49 +90,65 @@ async def get_tracking_snapshot(order_id: str, db: AsyncSession = Depends(get_db
         "delivery": {"lat": order.delivery_lat, "lng": order.delivery_lng, "address": order.delivery_address},
         "assigned_driver": driver_loc,
         "timeline": [
-            {"event_type": e.event_type, "occurred_at": e.occurred_at.isoformat()}
-            for e in sorted(order.events, key=lambda x: x.occurred_at)
-        ]
+            {"event_type": event.event_type, "occurred_at": event.occurred_at.isoformat()}
+            for event in sorted(order.events, key=lambda item: item.occurred_at)
+        ],
     }
+
 
 @router.websocket("/ws/{order_id}")
 async def websocket_tracking(websocket: WebSocket, order_id: str):
-    """
-    Real-time bi-directional WebSocket streaming live coordinates and status updates for an order.
-    """
+    """Authenticated tracking stream; browsers pass the bearer token as ?token=... ."""
+    token = websocket.query_params.get("token")
+    if not token:
+        await websocket.close(code=4401, reason="Authentication required")
+        return
+
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        user_id = payload.get("sub")
+        if not user_id:
+            raise JWTError("Missing subject")
+    except JWTError:
+        await websocket.close(code=4401, reason="Invalid authentication token")
+        return
+
+    async with AsyncSessionLocal() as db:
+        user_result = await db.execute(select(User).where(User.id == user_id, User.is_active.is_(True)))
+        user = user_result.scalars().first()
+        if not user:
+            await websocket.close(code=4401, reason="User not found or inactive")
+            return
+        order = await _load_tracking_order(db, order_id)
+        if not order:
+            await websocket.close(code=4404, reason="Order not found")
+            return
+        if not await _user_can_access_order(db, order, user):
+            await websocket.close(code=4403, reason="Access denied")
+            return
+
     await manager.connect(order_id, websocket)
     try:
-        # Send initial snapshot
-        async with AsyncSessionLocal() as db:
-            query = select(Order).options(selectinload(Order.delivery)).filter(Order.id == order_id)
-            res = await db.execute(query)
-            order = res.scalars().first()
-            if order:
-                await websocket.send_text(json.dumps({
-                    "event": "CONNECTED",
-                    "order_id": order.id,
-                    "status": order.status.value
-                }))
-
-        # Keep socket open and stream periodic driver state if assigned
         while True:
             await asyncio.sleep(2)
             async with AsyncSessionLocal() as db:
-                query = select(Order).options(selectinload(Order.delivery)).filter(Order.id == order_id)
-                res = await db.execute(query)
-                order = res.scalars().first()
-                if order and order.delivery and order.delivery.driver_id:
-                    d_res = await db.execute(select(Driver).filter(Driver.id == order.delivery.driver_id))
-                    driver = d_res.scalars().first()
+                order = await _load_tracking_order(db, order_id)
+                if not order or not await _user_can_access_order(db, order, user):
+                    await websocket.close(code=4403, reason="Order access revoked")
+                    break
+                message = {"event": "STATUS", "order_id": order.id, "status": order.status.value}
+                if order.delivery and order.delivery.driver_id:
+                    result = await db.execute(select(Driver).where(Driver.id == order.delivery.driver_id))
+                    driver = result.scalars().first()
                     if driver:
-                        await websocket.send_text(json.dumps({
+                        message.update({
                             "event": "TELEMETRY",
-                            "status": order.status.value,
                             "driver_id": driver.id,
                             "lat": driver.current_lat,
-                            "lng": driver.current_lng
-                        }))
+                            "lng": driver.current_lng,
+                        })
+                await websocket.send_text(json.dumps(message))
     except WebSocketDisconnect:
-        manager.disconnect(order_id, websocket)
-    except Exception:
+        pass
+    finally:
         manager.disconnect(order_id, websocket)
