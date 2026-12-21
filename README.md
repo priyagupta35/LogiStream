@@ -216,6 +216,28 @@ Access the real-time PyDeck operations map and analytics suite at **`http://loca
 
 ---
 
+## 🏗️ Data Engineering Warehouse (Star Schema, Data Quality & SQL Reports)
+
+1. **PostgreSQL Star Schema ([`warehouse/models.py`](warehouse/models.py)):**
+   - `fact_delivery` (one row per `order_id` with stage timestamps, dispatch/pickup/transit/total delivery durations, Haversine `route_distance_km`, 15-minute SLA flag, and outcome indicators).
+   - `dim_driver` (surrogate `driver_key`, unique `driver_id`, name, vehicle type, status).
+   - `dim_date` (`YYYYMMDD` `date_key`, calendar attributes, weekend indicator).
+   - `etl_ingested_events` (deduplication log keyed by `event_id`).
+2. **Idempotent Kafka-to-Postgres ETL ([`warehouse/kafka_etl.py`](warehouse/kafka_etl.py)):**
+   - Consumes `orders.events` and `delivery.events` in batches and upserts into `dim_date`, `dim_driver`, and `fact_delivery` (handling out-of-order events without creating duplicates on reruns).
+   - ```bash
+     python -m warehouse.kafka_etl
+     ```
+3. **Data Quality Checks ([`warehouse/quality_checks.py`](warehouse/quality_checks.py)):**
+   - Verifies **duplicates** (natural keys + duplicate lifecycle event types per order), **missing fields**, **invalid status changes** (lifecycle state-machine transitions + timestamp chronology), and **order vs. event counts** (fact vs. ingested events and OLTP `orders` vs. `fact_delivery`).
+   - ```bash
+     python -m warehouse.quality_checks
+     ```
+4. **Star Schema SQL Reports ([`sql/star_schema_reports.sql`](sql/star_schema_reports.sql)):**
+   - Production PostgreSQL reports using CTEs and window functions (`AVG OVER`, `LAG`, `DENSE_RANK`, `SUM OVER`) for **average delivery time**, **top drivers**, and **failure/cancellation rate**.
+
+---
+
 ## 🧪 Running the Test Suite
 
 ```bash
