@@ -12,11 +12,11 @@
 [![Streamlit](https://img.shields.io/badge/Streamlit-PyDeck_3D-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://streamlit.io/)
 
 <p align="center">
-  An event-driven logistics backend & data engineering pipeline simulating real-time dispatch systems.<br/>
-  Engineered to showcase <b>distributed systems</b>, <b>transactional outbox & idempotency</b>, <b>spatial fleet indexing</b>, and <b>star-schema warehouse analytics</b>.
+  An event-driven logistics backend simulating real-time dispatch systems.<br/>
+  Engineered to showcase <b>distributed systems</b>, <b>transactional outbox & idempotency</b>, <b>spatial fleet indexing</b>, and <b>real-time delivery telemetry</b>.
 </p>
 
-> *"I built an event-driven logistics backend that processes asynchronous delivery events, manages real-time driver state, guarantees event delivery via a transactional outbox, and loads events into an idempotent PostgreSQL star schema with data quality checks and live tracking."*
+> *"I built an event-driven logistics backend that processes asynchronous delivery events, manages real-time driver state, guarantees event delivery via a transactional outbox, and provides live tracking with monitoring and fault tolerance."*
 
 ---
 
@@ -47,16 +47,16 @@ LogiStream decouples client write operations from spatial dispatch and telemetri
                             │       Apache Kafka Broker         │
                             │    Topic: orders.events           │
                             │    (Keyed by order_id)            │
+                            └─────────────────┬─────────────────┘
+                                              │
+                                              ▼
+                            ┌───────────────────────────────────┐
+                            │     Dispatch Consumer Service     │
+                            │   • Idempotency Guard Table       │
+                            │   • Redis GEO Nearest Search      │
                             └─────────┬───────────────┬─────────┘
-                                      │               │
-                                      ▼               └───────────────────────┐
-                            ┌───────────────────────────────────┐             ▼
-                            │     Dispatch Consumer Service     │   ┌───────────────────────────┐
-                            │   • Idempotency Guard Table       │   │ Warehouse Kafka ETL       │
-                            │   • Redis GEO Nearest Search      │   │ • fact_delivery           │
-                            └─────────┬───────────────┬─────────┘   │ • dim_driver / dim_date   │
-              Nearest Driver Found    │               │ No Driver   │ • Data Quality Checks     │
-                                      ▼               ▼             └───────────────────────────┘
+              Nearest Driver Found    │               │ No Driver / Timeout
+                                      ▼               ▼
                 ┌───────────────────────────┐   ┌───────────────────────────┐
                 │ DriverAssigned Event      │   │ Kafka orders.retry / dlq  │
                 │ Topic: delivery.events    │   └───────────────────────────┘
@@ -82,7 +82,6 @@ LogiStream decouples client write operations from spatial dispatch and telemetri
 | **Event Backbone** | Apache Kafka (KRaft mode) | Partitioned event topics (`orders.events`, `delivery.events`, `orders.retry`, `orders.dlq`) |
 | **Real-Time Spatial State**| Redis 7 (GEO commands) | Spatial fleet indexing via `GEOADD` and `GEOSEARCH` |
 | **Relational Persistence**| PostgreSQL 16, SQLAlchemy 2.0 | ACID transactions, `outbox_events` relay, and `processed_events` deduplication |
-| **Data Warehouse & Quality** | PostgreSQL Star Schema, SQL, Pytest | `fact_delivery`, `dim_driver`, `dim_date`, idempotent Kafka ETL, quality checks & CTE/window reports |
 | **Telemetry & Visuals** | Streamlit + PyDeck 3D | Real-time operations dashboard with interactive route arcs and live driver pins |
 | **Observability** | Prometheus | HTTP request count and latency metrics exposed at `/metrics` |
 | **Containerization** | Docker, Docker Compose | 1-command reproducible cluster environment |
@@ -215,37 +214,10 @@ Access the real-time PyDeck operations map and analytics suite at **`http://loca
 
 ---
 
-## 🏗️ Data Engineering Warehouse (Star Schema, Data Quality & SQL Reports)
-
-1. **PostgreSQL Star Schema ([`warehouse/models.py`](warehouse/models.py)):**
-   - `fact_delivery` (one row per `order_id` with stage timestamps, dispatch/pickup/transit/total delivery durations, Haversine `route_distance_km`, 15-minute SLA flag, and outcome indicators).
-   - `dim_driver` (surrogate `driver_key`, unique `driver_id`, name, vehicle type, status).
-   - `dim_date` (`YYYYMMDD` `date_key`, calendar attributes, weekend indicator).
-   - `etl_ingested_events` (deduplication log keyed by `event_id`).
-2. **Idempotent Kafka-to-Postgres ETL ([`warehouse/kafka_etl.py`](warehouse/kafka_etl.py)):**
-   - Consumes `orders.events` and `delivery.events` in batches and upserts into `dim_date`, `dim_driver`, and `fact_delivery` (handling out-of-order events without creating duplicates on reruns).
-3. **Data Quality Checks ([`warehouse/quality_checks.py`](warehouse/quality_checks.py)):**
-   - Verifies **duplicates** (natural keys + duplicate lifecycle event types per order), **missing fields**, **invalid status changes** (lifecycle state-machine transitions + timestamp chronology), and **order vs. event counts** (fact vs. ingested events and OLTP `orders` vs. `fact_delivery`).
-4. **Star Schema SQL Reports ([`sql/star_schema_reports.sql`](sql/star_schema_reports.sql)):**
-   - Production PostgreSQL reports using CTEs and window functions (`AVG OVER`, `LAG`, `DENSE_RANK`, `SUM OVER`) for **average delivery time**, **top drivers**, and **failure/cancellation rate**.
-
-```bash
-# 1. Load Kafka events idempotently into PostgreSQL star schema
-python -m warehouse.kafka_etl
-
-# 2. Run data quality checks (duplicates, missing fields, status transitions, count reconciliation)
-python -m warehouse.quality_checks
-
-# 3. Execute star schema CTE & window-function SQL reports in PostgreSQL
-docker compose exec -T postgres psql -U logistream -d logistream_db -f /dev/stdin < sql/star_schema_reports.sql
-```
-
----
-
 ## 🧪 Running the Test Suite
 
 ```bash
-# Run all 32 unit, integration, outbox, ETL, and data quality tests (matches GitHub Actions CI)
+# Run all 23 unit, auth, analytics, and transactional outbox tests (matches GitHub Actions CI)
 PYTHONPATH=. python -m pytest -v tests/
 ```
 
@@ -297,13 +269,11 @@ LogiStream/
 ├── services/
 │   ├── dispatch/           # Kafka consumer for nearest-driver matching (Redis GEO) + retry/DLQ routing
 │   └── simulator/          # Active delivery GPS & lifecycle simulator
-├── warehouse/              # Star schema models, idempotent Kafka ETL, and data quality checks
 ├── sql/
-│   ├── analytics_queries.sql
-│   └── star_schema_reports.sql
+│   └── analytics_queries.sql
 ├── dashboard/              # Streamlit + PyDeck 3D operations & analytics dashboard
 ├── notebooks/              # Delivery SLA exploratory data analysis notebook
-├── tests/                  # Pytest suite (auth, dispatch, idempotency, analytics, outbox, ETL, quality)
+├── tests/                  # Pytest suite (auth, dispatch, idempotency, analytics, outbox)
 ├── .github/workflows/ci.yml
 ├── benchmark_redis_geo.py
 ├── load_test.py
