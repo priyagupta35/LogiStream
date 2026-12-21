@@ -334,33 +334,50 @@ async def consume_kafka_to_star_schema(
         auto_offset_reset="earliest",
     )
 
-    events: List[Dict[str, Any]] = []
+    def _load_lookup() -> Dict[str, Dict[str, Any]]:
+        with SessionLocal() as db:
+            return load_driver_lookup_from_oltp(db)
+
+    def _ingest_batch(batch_events: List[Dict[str, Any]], lookup: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
+        with SessionLocal() as db:
+            return ingest_kafka_events(batch_events, db, driver_lookup=lookup)
+
+    driver_lookup = await asyncio.to_thread(_load_lookup)
+    totals = {"processed": 0, "skipped_duplicate": 0, "skipped_invalid": 0}
+    total_seen = 0
+
     await consumer.start()
     try:
         while True:
-            batches = await consumer.getmany(timeout_ms=idle_timeout_ms, max_records=500)
+            batches = await consumer.getmany(timeout_ms=idle_timeout_ms, max_records=250)
             if not batches:
                 break
+
+            batch_events: List[Dict[str, Any]] = []
             for tp, messages in batches.items():
                 for msg in messages:
                     try:
                         parsed = json.loads(msg.value.decode("utf-8"))
                         parsed["_topic"] = tp.topic
-                        events.append(parsed)
+                        batch_events.append(parsed)
                     except Exception as exc:
                         logger.warning(f"Skipping unreadable Kafka message at {tp.topic}@{msg.offset}: {exc}")
-                    if max_events and len(events) >= max_events:
+                    total_seen += 1
+                    if max_events and total_seen >= max_events:
                         break
-                if max_events and len(events) >= max_events:
+                if max_events and total_seen >= max_events:
                     break
-            if max_events and len(events) >= max_events:
+
+            if batch_events:
+                batch_stats = await asyncio.to_thread(_ingest_batch, batch_events, driver_lookup)
+                for k, v in batch_stats.items():
+                    totals[k] = totals.get(k, 0) + v
+
+            await consumer.commit()
+            if max_events and total_seen >= max_events:
                 break
 
-        with SessionLocal() as db:
-            stats = ingest_kafka_events(events, db)
-
-        await consumer.commit()
-        return stats
+        return totals
     finally:
         await consumer.stop()
         engine.dispose()
