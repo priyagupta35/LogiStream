@@ -229,5 +229,5 @@ python -m unittest discover tests/
 *Netaji Subhash Engineering College, Kolkata*
 
 - **GitHub:** [@priyagupta35](https://github.com/priyagupta35)
-- **LinkedIn:** [Priya Gupta](https://www.linkedin.com/in/priya-gupta-b4a79528a/)
-- **Email:** [priyagupta.csbs@gmail.com](mailto:priyagupta.csbs@gmail.com)
+- **LinkedIn:** [Priya Gupta](https://www.linkedin.com/in/priya-gupta35)
+- **Email:** [pg8206643@gmail.com](mailto:pg8206643@gmail.com)
