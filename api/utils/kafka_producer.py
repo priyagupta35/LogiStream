@@ -38,6 +38,32 @@ class EventProducer:
             self._is_connected = False
             logger.info("Kafka Producer stopped")
 
+    async def publish_envelope(self, topic: str, key: str, envelope_dict: Dict[str, Any]) -> None:
+        """
+        Publishes a pre-built EventEnvelope dict to Kafka, partitioned by key.
+        Raises an exception if Kafka is unavailable or publishing fails so callers
+        (such as the transactional outbox relay) can retry safely.
+        """
+        if not self._is_connected or not self._producer:
+            await self.start()
+        if not self._is_connected or not self._producer:
+            raise ConnectionError(f"Kafka producer unavailable at {settings.KAFKA_BOOTSTRAP_SERVERS}")
+
+        try:
+            await self._producer.send_and_wait(
+                topic=topic,
+                key=key,
+                value=envelope_dict,
+            )
+            logger.info(
+                f"Emitted {envelope_dict.get('event_type')} for order {key} to {topic} "
+                f"[event_id={envelope_dict.get('event_id')}]"
+            )
+        except Exception as e:
+            self._is_connected = False
+            logger.error(f"Failed to publish event {envelope_dict.get('event_id')} to {topic}: {e}")
+            raise
+
     async def emit_event(
         self,
         topic: str,
@@ -53,31 +79,8 @@ class EventProducer:
             order_id=order_id,
             payload=payload
         )
-
-        if not self._is_connected:
-            # Attempt reconnect
-            try:
-                if not self._producer:
-                    await self.start()
-                else:
-                    await self._producer.start()
-                    self._is_connected = True
-            except Exception as e:
-                logger.error(f"Kafka unavailable. Storing event locally. Error: {e}")
-                return envelope
-
-        try:
-            # Keying by order_id guarantees ordered delivery per delivery lifecycle
-            await self._producer.send_and_wait(
-                topic=topic,
-                key=order_id,
-                value=envelope.dict()
-            )
-            logger.info(f"Emitted {event_type} for order {order_id} to {topic} [event_id={envelope.event_id}]")
-        except Exception as e:
-            logger.error(f"Failed to publish event {envelope.event_id} to {topic}: {e}")
-            raise e
-
+        envelope_dict = envelope.model_dump() if hasattr(envelope, "model_dump") else envelope.dict()
+        await self.publish_envelope(topic=topic, key=order_id, envelope_dict=envelope_dict)
         return envelope
 
 producer = EventProducer()

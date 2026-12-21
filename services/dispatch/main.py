@@ -1,12 +1,14 @@
 import asyncio
 import json
 import logging
+from datetime import datetime
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
 from api.config import settings
 from api.models.entities import Order, Delivery, DeliveryEvent, ProcessedEvent, OrderStatus, Driver
+from api.utils.outbox import OUTBOX_STATUS_PUBLISHED, build_outbox_event
 from api.utils.redis_client import RedisClient
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [DISPATCH] %(levelname)s - %(message)s")
@@ -77,26 +79,39 @@ async def process_order_created(event_data: dict, db: AsyncSession, producer: AI
         )
         db.add(processed_token)
 
-        # Commit DB transaction
-        await db.commit()
-
-        # Emit DriverAssigned event to delivery.events topic
-        assigned_envelope = {
-            "event_id": f"assign-{event_id}",
-            "event_type": "DriverAssigned",
-            "order_id": order_id,
-            "payload": {
+        # Persist DriverAssigned in outbox in the same atomic transaction
+        outbox_event = build_outbox_event(
+            topic=settings.KAFKA_DELIVERY_EVENTS_TOPIC,
+            event_type="DriverAssigned",
+            order_id=order_id,
+            event_id=f"assign-{event_id}",
+            payload={
                 "order_id": order_id,
                 "driver_id": nearest_driver_id,
                 "pickup": [order.pickup_lat, order.pickup_lng],
-                "delivery": [order.delivery_lat, order.delivery_lng]
-            }
-        }
-        await producer.send_and_wait(
-            settings.KAFKA_DELIVERY_EVENTS_TOPIC,
-            key=order_id.encode("utf-8"),
-            value=json.dumps(assigned_envelope).encode("utf-8")
+                "delivery": [order.delivery_lat, order.delivery_lng],
+            },
         )
+        db.add(outbox_event)
+
+        # Commit DB transaction
+        await db.commit()
+
+        # Fast-path publish DriverAssigned; outbox relay retries if Kafka fails here
+        try:
+            await producer.send_and_wait(
+                settings.KAFKA_DELIVERY_EVENTS_TOPIC,
+                key=order_id.encode("utf-8"),
+                value=outbox_event.payload.encode("utf-8"),
+            )
+            outbox_event.status = OUTBOX_STATUS_PUBLISHED
+            outbox_event.published_at = datetime.utcnow()
+            await db.commit()
+        except Exception as exc:
+            logger.warning(
+                f"Immediate DriverAssigned publish failed for order {order_id}; "
+                f"outbox relay will retry: {exc}"
+            )
     else:
         raise NoDriverAvailable(f"No available driver for order {order_id}")
 

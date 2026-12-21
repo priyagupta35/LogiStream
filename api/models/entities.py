@@ -123,3 +123,26 @@ class ProcessedEvent(Base):
     __table_args__ = (
         UniqueConstraint("event_id", name="uq_processed_event_id"),
     )
+
+
+class OutboxEvent(Base):
+    """
+    Transactional Outbox table.
+    Persisted atomically in the same DB transaction as business state changes so
+    domain events are never lost if Kafka is temporarily unavailable.
+    """
+    __tablename__ = "outbox_events"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    event_id = Column(String(100), unique=True, nullable=False, index=True)
+    aggregate_type = Column(String(50), nullable=False, default="Order")
+    aggregate_id = Column(String(100), nullable=False, index=True)
+    topic = Column(String(150), nullable=False)
+    event_type = Column(String(100), nullable=False, index=True)
+    payload = Column(Text, nullable=False)  # JSON serialized EventEnvelope
+    status = Column(String(20), nullable=False, default="PENDING", index=True)
+    retry_count = Column(Integer, nullable=False, default=0)
+    next_retry_at = Column(DateTime, nullable=True, index=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    published_at = Column(DateTime, nullable=True)

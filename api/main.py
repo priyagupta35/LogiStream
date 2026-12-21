@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
@@ -5,8 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 
 from api.config import settings
-from api.database import engine, Base
+from api.database import engine, Base, AsyncSessionLocal
 from api.utils.kafka_producer import producer
+from api.utils.outbox import run_outbox_relay
 from api.utils.redis_client import redis_client
 from api.routers import auth, orders, drivers, tracking, analytics
 
@@ -45,10 +47,18 @@ async def lifespan(app: FastAPI):
     # 3. Connect Redis
     await redis_client.connect()
 
+    # 4. Start Transactional Outbox Relay
+    outbox_stop_event = asyncio.Event()
+    outbox_relay_task = asyncio.create_task(
+        run_outbox_relay(AsyncSessionLocal, producer, stop_event=outbox_stop_event)
+    )
+
     yield
 
     # Teardown
     logger.info("Shutting down LogiStream API Service...")
+    outbox_stop_event.set()
+    await outbox_relay_task
     await producer.stop()
     await redis_client.disconnect()
     await engine.dispose()

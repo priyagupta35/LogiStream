@@ -11,6 +11,7 @@ from api.schemas.schemas import OrderCreate, OrderResponse, OrderStatusUpdate
 from api.security import get_current_user
 from api.config import settings
 from api.utils.kafka_producer import producer
+from api.utils.outbox import build_outbox_event, publish_outbox_event
 
 router = APIRouter(prefix="/orders", tags=["Orders & Logistics"])
 
@@ -52,29 +53,29 @@ async def create_order(
         })
     )
     db.add(init_event)
-    await db.commit()
-    await db.refresh(new_order, ["delivery", "events"])
 
-    # Emit Kafka event to orders.events (asynchronous backbone)
-    try:
-        await producer.emit_event(
-            topic=settings.KAFKA_ORDER_EVENTS_TOPIC,
-            event_type="OrderCreated",
-            order_id=new_order.id,
-            payload={
-                "order_id": new_order.id,
-                "customer_id": current_user.id,
-                "pickup_lat": new_order.pickup_lat,
-                "pickup_lng": new_order.pickup_lng,
-                "pickup_address": new_order.pickup_address,
-                "delivery_lat": new_order.delivery_lat,
-                "delivery_lng": new_order.delivery_lng,
-                "package_weight_kg": new_order.package_weight_kg
-            }
-        )
-    except Exception as e:
-        # DB is committed; background retry or outbox pattern ensures eventual consistency
-        pass
+    # Record transactional outbox event in the same atomic DB transaction
+    outbox_event = build_outbox_event(
+        topic=settings.KAFKA_ORDER_EVENTS_TOPIC,
+        event_type="OrderCreated",
+        order_id=new_order.id,
+        payload={
+            "order_id": new_order.id,
+            "customer_id": current_user.id,
+            "pickup_lat": new_order.pickup_lat,
+            "pickup_lng": new_order.pickup_lng,
+            "pickup_address": new_order.pickup_address,
+            "delivery_lat": new_order.delivery_lat,
+            "delivery_lng": new_order.delivery_lng,
+            "package_weight_kg": new_order.package_weight_kg,
+        },
+    )
+    db.add(outbox_event)
+    await db.commit()
+
+    # Fast-path publish; if Kafka is down, the outbox relay guarantees eventual delivery
+    await publish_outbox_event(db, outbox_event.id, producer)
+    await db.refresh(new_order, ["delivery", "events"])
 
     return new_order
 
@@ -119,7 +120,7 @@ async def cancel_order(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    query = select(Order).filter(Order.id == order_id)
+    query = select(Order).options(selectinload(Order.delivery)).filter(Order.id == order_id)
     res = await db.execute(query)
     order = res.scalars().first()
 
@@ -140,18 +141,17 @@ async def cancel_order(
         payload=json.dumps({"reason": "User requested cancellation"})
     )
     db.add(event)
-    await db.commit()
-    await db.refresh(order)
 
-    # Emit event to Kafka
-    try:
-        await producer.emit_event(
-            topic=settings.KAFKA_ORDER_EVENTS_TOPIC,
-            event_type="OrderCancelled",
-            order_id=order.id,
-            payload={"order_id": order.id, "cancelled_by": current_user.id}
-        )
-    except Exception:
-        pass
+    outbox_event = build_outbox_event(
+        topic=settings.KAFKA_ORDER_EVENTS_TOPIC,
+        event_type="OrderCancelled",
+        order_id=order.id,
+        payload={"order_id": order.id, "cancelled_by": current_user.id},
+    )
+    db.add(outbox_event)
+    await db.commit()
+
+    await publish_outbox_event(db, outbox_event.id, producer)
+    await db.refresh(order, ["delivery"])
 
     return order
