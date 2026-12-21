@@ -36,10 +36,7 @@ class RedisClient:
         if not self._redis:
             return
         info_key = f"driver:{driver_id}:info"
-        await self._redis.hset(
-            info_key,
-            mapping={"lat": str(lat), "lng": str(lng), "status": status},
-        )
+        await self._redis.hset(info_key, mapping={"lat": str(lat), "lng": str(lng), "status": status})
         await self._redis.expire(info_key, 120)
         if status == "AVAILABLE":
             await self._redis.geoadd(settings.REDIS_DRIVER_GEO_KEY, (lng, lat, driver_id))
@@ -63,18 +60,29 @@ class RedisClient:
                 count=20,
             )
             for driver_id in results:
-                status = await self._redis.hget(f"driver:{driver_id}:info", "status")
-                if status == "AVAILABLE":
+                if await self._redis.hget(f"driver:{driver_id}:info", "status") == "AVAILABLE":
                     return driver_id
             return None
         except Exception as exc:
             logger.error("Error executing Redis GEOSEARCH: %s", exc)
             return None
 
-    async def set_driver_busy(self, driver_id: str):
-        if self._redis:
-            await self._redis.hset(f"driver:{driver_id}:info", "status", "BUSY")
+    async def set_driver_status(self, driver_id: str, status: str):
+        if not self._redis:
+            return
+        await self._redis.hset(f"driver:{driver_id}:info", "status", status)
+        if status == "AVAILABLE":
+            info = await self._redis.hgetall(f"driver:{driver_id}:info")
+            if info.get("lat") is not None and info.get("lng") is not None:
+                await self._redis.geoadd(
+                    settings.REDIS_DRIVER_GEO_KEY,
+                    (float(info["lng"]), float(info["lat"]), driver_id),
+                )
+        else:
             await self._redis.zrem(settings.REDIS_DRIVER_GEO_KEY, driver_id)
+
+    async def set_driver_busy(self, driver_id: str):
+        await self.set_driver_status(driver_id, "BUSY")
 
     async def set_driver_available(self, driver_id: str, lat: float, lng: float):
         if self._redis:
