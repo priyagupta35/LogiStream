@@ -93,15 +93,18 @@ LogiStream decouples client write operations from spatial dispatch and telemetri
 
 ## 🛡️ Reliability & Fault Tolerance Guarantees
 
-1. **Transactional Idempotency:**
+1. **Transactional Outbox (`outbox_events`):**
+   - Order creation (`OrderCreated`), cancellation (`OrderCancelled`), and dispatch (`DriverAssigned`) write an `OutboxEvent` row in the **same atomic PostgreSQL transaction** as the business state change.
+   - After commit, a fast-path publish runs immediately and a background outbox relay (`api/utils/outbox.py`) polls `PENDING` rows (using `FOR UPDATE SKIP LOCKED` on PostgreSQL) with exponential backoff so Kafka outages never lose committed events.
+2. **Transactional Idempotency (`processed_events`):**
    - Every consumer queries the `processed_events` table before applying business changes.
-   - Inserting the idempotency token and updating the business entity share a **single atomic database transaction**.
+   - Inserting the idempotency token, updating the business entity, and writing any downstream outbox event share a **single atomic database transaction**.
    - The Kafka consumer commits the message offset **only after** the database transaction commits successfully, giving at-least-once delivery with idempotent processing.
-2. **Keyed Topic Partitioning:**
+3. **Keyed Topic Partitioning:**
    - All Kafka messages are keyed by `order_id`, ensuring strict sequential delivery per order lifecycle.
-3. **Dead-Letter Queue (DLQ) & Exponential Retries:**
+4. **Dead-Letter Queue (DLQ) & Exponential Retries:**
    - Unassignable orders or transient network failures publish to `orders.retry` with exponential backoff before routing poison-pill events to `orders.dlq`.
-4. **Redis Ephemeral Spatial Cache:**
+5. **Redis Ephemeral Spatial Cache:**
    - Inactive driver heartbeats automatically expire via Redis TTL, preventing phantom dispatch to offline units.
 
 ---
@@ -218,6 +221,44 @@ Access the real-time PyDeck operations map and analytics suite at **`http://loca
 ```bash
 # Run the test suite
 pytest -v tests/
+```
+
+---
+
+## ⚡ Benchmarks & Load Testing
+
+### 1. Redis GEO Query Latency ([`benchmark_redis_geo.py`](benchmark_redis_geo.py))
+
+**Setup:** Redis 7 (`redis:7-alpine`) running in Docker Compose on `localhost:6379`, FastAPI (`uvicorn api.main:app --host 127.0.0.1 --port 8000`) running locally, 4 seeded GEO driver entries, and 50 warmup iterations.
+
+**Command:**
+```bash
+python benchmark_redis_geo.py --api-url http://localhost:8000/api/v1
+```
+
+**Measured Results:**
+| Benchmark | Samples | Min | Mean | P50 | P95 | P99 | Max |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `GEOSEARCH` (`redis_geosearch_raw`) | 1000 | 0.732 ms | 1.214 ms | 1.124 ms | 1.928 ms | 2.418 ms | 3.197 ms |
+| `RedisClient.find_nearest_driver` (`GEOSEARCH` + `HGET`) | 1000 | 1.319 ms | 1.899 ms | 1.699 ms | 3.027 ms | 3.488 ms | 4.809 ms |
+| `GET /api/v1/drivers/nearby` (HTTP end-to-end) | 200 | 6.704 ms | 10.891 ms | 9.777 ms | 15.633 ms | 21.234 ms | 58.722 ms |
+
+> Because localhost TCP round-trips and the secondary `HGET` status check put `find_nearest_driver` at **1.699 ms p50** (and raw `GEOSEARCH` at **1.124 ms p50**), the API documentation describes this as low-latency Redis GEO discovery rather than sub-millisecond.
+
+### 2. Order Ingestion Load Test ([`load_test.py`](load_test.py))
+
+**Setup:** PostgreSQL 16, Redis 7, and Apache Kafka 7.6 running via `docker compose up -d postgres redis kafka`, with FastAPI (`uvicorn api.main:app --host 127.0.0.1 --port 8000`) running locally in Python 3.11 with transactional outbox persistence and live Kafka publishing enabled. Sends 500 `POST /api/v1/orders` requests with concurrency 20.
+
+**Command:**
+```bash
+python load_test.py
+```
+
+**Measured Results:**
+```text
+requests=500 concurrency=20 errors=0
+duration=13.9s throughput=35.9 req/s
+latency ms: p50=525 p95=816 p99=1275
 ```
 
 ---
