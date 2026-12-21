@@ -216,8 +216,8 @@ Access the real-time PyDeck operations map and analytics suite at **`http://loca
 ## 🧪 Running the Test Suite
 
 ```bash
-# Run unit & idempotency tests
-python -m unittest discover tests/
+# Run the test suite
+pytest -v tests/
 ```
 
 ---
