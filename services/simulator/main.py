@@ -29,12 +29,11 @@ def interpolate(p1: float, p2: float, step: float = 0.25) -> float:
 
 def emit_event(db: AsyncSession, event_type: str, order_id: str, driver_id: str):
     """Persist lifecycle events to the transactional outbox with the state change."""
-    envelope_id = f"sim-{order_id}-{event_type}"
     db.add(build_outbox_event(
         topic=settings.KAFKA_DELIVERY_EVENTS_TOPIC,
         event_type=event_type,
         order_id=order_id,
-        event_id=envelope_id,
+        event_id=f"sim-{order_id}-{event_type}",
         payload={"order_id": order_id, "driver_id": driver_id},
     ))
 
@@ -44,10 +43,8 @@ async def simulate_active_deliveries(producer: AIOKafkaProducer):
         query = select(Order).options(
             selectinload(Order.delivery).selectinload(Delivery.driver)
         ).filter(Order.status.in_([
-            OrderStatus.ASSIGNED,
-            OrderStatus.PICKED_UP,
-            OrderStatus.IN_TRANSIT,
-            OrderStatus.OUT_FOR_DELIVERY,
+            OrderStatus.ASSIGNED, OrderStatus.PICKED_UP,
+            OrderStatus.IN_TRANSIT, OrderStatus.OUT_FOR_DELIVERY,
         ])).with_for_update(skip_locked=True)
 
         result = await db.execute(query)
@@ -56,7 +53,6 @@ async def simulate_active_deliveries(producer: AIOKafkaProducer):
         for order in active_orders:
             if not order.delivery or not order.delivery.driver:
                 continue
-
             driver = order.delivery.driver
             if driver.current_lat is None or driver.current_lng is None:
                 driver.current_lat = order.pickup_lat + 0.015
@@ -81,25 +77,31 @@ async def simulate_active_deliveries(producer: AIOKafkaProducer):
                 target_lat, target_lng = order.delivery_lat, order.delivery_lng
                 driver.current_lat = interpolate(driver.current_lat, target_lat, 0.3)
                 driver.current_lng = interpolate(driver.current_lng, target_lng, 0.3)
-
                 if order.status == OrderStatus.IN_TRANSIT and abs(driver.current_lat - target_lat) < 0.01:
                     order.status = OrderStatus.OUT_FOR_DELIVERY
                     db.add(DeliveryEvent(order_id=order.id, event_type="OutForDelivery"))
                     emit_event(db, "OutForDelivery", order.id, driver.id)
-
                 if abs(driver.current_lat - target_lat) < 0.002 and abs(driver.current_lng - target_lng) < 0.002:
                     order.status = OrderStatus.DELIVERED
                     order.delivery.delivered_at = datetime.utcnow()
                     driver.status = DriverStatus.AVAILABLE
                     db.add(DeliveryEvent(order_id=order.id, event_type="OrderDelivered"))
                     emit_event(db, "OrderDelivered", order.id, driver.id)
-                    await redis_client.set_driver_available(driver.id, driver.current_lat, driver.current_lng)
 
             driver.last_ping = datetime.utcnow()
-            await redis_client.update_driver_location(driver.id, driver.current_lat, driver.current_lng)
+            await redis_client.update_driver_location(
+                driver.id, driver.current_lat, driver.current_lng, status=driver.status.value
+            )
 
-        # State changes, audit rows, and outbound Kafka events commit atomically.
+        # Business state, audit rows, and Kafka outbox events commit atomically.
         await db.commit()
+
+    # Refresh availability in Redis only after the database transaction commits.
+    # This avoids exposing a driver as AVAILABLE if the delivery commit fails.
+    for order in active_orders:
+        if order.status == OrderStatus.DELIVERED and order.delivery and order.delivery.driver:
+            driver = order.delivery.driver
+            await redis_client.set_driver_available(driver.id, driver.current_lat, driver.current_lng)
 
 
 async def run_simulator():
